@@ -1,8 +1,8 @@
 /-!
 # SHA-256
 
-A small, self-contained SHA-256 over `ByteArray`, as in angelia and taxis: krisis keeps only
-hashes of the tokens it accepts.
+A small, self-contained SHA-256 over `ByteArray`: krisis keeps only hashes of the tokens it
+accepts.
 -/
 
 namespace Krisis.Crypto

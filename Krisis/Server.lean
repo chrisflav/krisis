@@ -9,7 +9,7 @@ import Krisis.Db
 
 Two kinds of principal, both by bearer token:
 
-- **the owner**, Christian: reads what is waiting and answers questions;
+- **the owner**: reads what is waiting and answers questions;
 - **an asker**, by name: asks, reads and withdraws its own decisions, reports them resolved, and
   reports the set it still has open. Every asker route names an `external_id`, and the asker's
   name is the `source` it is looked up under, so an asker cannot so much as name another's

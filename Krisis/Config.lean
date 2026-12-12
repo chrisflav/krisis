@@ -4,7 +4,7 @@ import Krisis.Model
 # Configuration
 
 A JSON file. Tokens appear in it only as SHA-256 hashes (`krisis new-token` makes one and prints
-both): the owner's, for Christian until sign-in through pyle replaces it, and one per asker,
+both): the owner's, until sign-in through an identity provider replaces it, and one per asker,
 whose name is the `source` of every decision it asks.
 -/
 

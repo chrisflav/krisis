@@ -26,7 +26,7 @@ def question : Asked :=
 
 def approval : Asked :=
   { kind := .approval, title := "Merge nixos-config#175"
-    link := some "https://kleis.merten.dev/.kleis/approve/00ff" }
+    link := some "https://approvals.example.org/approve/00ff" }
 
 def transitions (s : Suite) : IO Unit := do
   IO.println "transitions"
@@ -45,7 +45,7 @@ def validation (s : Suite) : IO Unit := do
   s.check "an approval" (approval.validate matches .ok _)
   s.check "an approval needs a link" ({ approval with link := none }.validate matches .error _)
   s.check "links are https"
-    ({ approval with link := some "http://kleis.merten.dev/x" }.validate matches .error _)
+    ({ approval with link := some "http://approvals.example.org/x" }.validate matches .error _)
   s.check "no javascript: links"
     ({ approval with link := some "javascript:alert(1)" }.validate matches .error _)
   s.check "no whitespace in links"
@@ -58,7 +58,7 @@ def validation (s : Suite) : IO Unit := do
   s.check "not another one" (!validAnswer #["yes", "no"] "maybe")
   s.check "free text" (validAnswer #[] "in an hour")
   s.check "not empty" (!validAnswer #[] " ")
-  s.check "external ids" (validExternalId "kleis:3f-a1.b_2" && !validExternalId "a/b"
+  s.check "external ids" (validExternalId "gate:3f-a1.b_2" && !validExternalId "a/b"
     && !validExternalId "" && !validExternalId ".." && !validExternalId ".")
   s.check "no control characters in a title"
     ({ question with title := "a\rb" }.validate matches .error _)
@@ -80,15 +80,15 @@ def validation (s : Suite) : IO Unit := do
 def askers (s : Suite) : IO Unit := do
   IO.println "askers"
   let agent : Asker := { name := "ops", tokenHash := "" }
-  let kleis : Asker :=
-    { name := "kleis", tokenHash := "", approvalOrigin := some "https://kleis.merten.dev" }
+  let gate : Asker :=
+    { name := "gate", tokenHash := "", approvalOrigin := some "https://approvals.example.org" }
   s.check "an agent asks questions" (agent.mayAsk question matches .ok _)
   s.check "an agent does not list approvals" (agent.mayAsk approval matches .error _)
-  s.check "kleis lists approvals under its origin" (kleis.mayAsk approval matches .ok _)
-  s.check "not elsewhere" (kleis.mayAsk { approval with link := some "https://evil.example/x" }
+  s.check "the gate lists approvals under its origin" (gate.mayAsk approval matches .ok _)
+  s.check "not elsewhere" (gate.mayAsk { approval with link := some "https://evil.example/x" }
     matches .error _)
-  s.check "not on a lookalike host" (kleis.mayAsk
-    { approval with link := some "https://kleis.merten.dev.evil.example/x" } matches .error _)
+  s.check "not on a lookalike host" (gate.mayAsk
+    { approval with link := some "https://approvals.example.org.evil.example/x" } matches .error _)
 
 def config (s : Suite) : IO Unit := do
   IO.println "config"
@@ -96,8 +96,8 @@ def config (s : Suite) : IO Unit := do
   let h2 := Crypto.sha256Hex "two"
   let parse (text : String) := Json.parse text >>= Config.ofJson
   s.check "a config" (parse s!"\{\"ownerTokenHash\": \"{h1}\", \"askers\": [\{\"name\": \"ops\",
-    \"tokenHash\": \"{h2}\"}, \{\"name\": \"kleis\", \"tokenHash\": \"{Crypto.sha256Hex "k"}\",
-    \"approvalOrigin\": \"https://kleis.merten.dev\"}]}" matches .ok _)
+    \"tokenHash\": \"{h2}\"}, \{\"name\": \"gate\", \"tokenHash\": \"{Crypto.sha256Hex "k"}\",
+    \"approvalOrigin\": \"https://approvals.example.org\"}]}" matches .ok _)
   s.check "the owner's token is not an asker's" (parse s!"\{\"ownerTokenHash\": \"{h1}\",
     \"askers\": [\{\"name\": \"ops\", \"tokenHash\": \"{h1}\"}]}" matches .error _)
   s.check "an origin has no path" (parse s!"\{\"ownerTokenHash\": \"{h1}\", \"askers\":
@@ -125,7 +125,8 @@ def askOk (db : Db.Conn) (source ext : String) (a : Asked) (now : Int) : IO Deci
 
 def store (s : Suite) : IO Unit := do
   IO.println "store"
-  let path : System.FilePath := s!"/tmp/krisis-test-{← randomId}.db"
+  let dir := (← IO.getEnv "TMPDIR").getD "/tmp"
+  let path : System.FilePath := dir / s!"krisis-test-{← randomId}.db"
   let db ← Db.connect path
   try
     let d ← askOk db "ops" "q1" question 100
@@ -160,9 +161,9 @@ def store (s : Suite) : IO Unit := do
     | .ok r => s.eq "the asker picks the answer up" (r.status, r.answer) (.resolved, some "yes")
     | _ => s.check "the asker picks the answer up" false
     -- Reconciliation: an asker's open set closes what it no longer lists.
-    let a1 ← askOk db "kleis" "a1" approval 110
-    let a2 ← askOk db "kleis" "a2" approval 110
-    let closed ← Db.reconcile db "kleis" #["a2"] 111
+    let a1 ← askOk db "gate" "a1" approval 110
+    let a2 ← askOk db "gate" "a2" approval 110
+    let closed ← Db.reconcile db "gate" #["a2"] 111
     s.eq "reconcile closes what is not listed" closed #[a1.id]
     let w ← Db.waiting db 112
     s.check "a2 still waits, a1 does not" (w.any (·.id == a2.id) && !w.any (·.id == a1.id))

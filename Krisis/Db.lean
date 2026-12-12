@@ -7,7 +7,7 @@ import Krisis.Util
 
 One table, `decision`, unique on `(source, external_id)`. Every change of status is a
 compare-and-set on the status (and, for an answer, the revision) it was decided from, so two
-writers racing — an asker withdrawing while Christian answers — cannot both win: the loser
+writers racing — an asker withdrawing while the owner answers — cannot both win: the loser
 finds the row moved and gets a conflict.
 -/
 
@@ -135,7 +135,7 @@ inductive Asking where
   | full
 
 /-- Ask, or ask again. A new `(source, externalId)` is a new open decision. An open one takes
-    what it is asked now, its revision bumped if what Christian reads changed. A closed one
+    what it is asked now, its revision bumped if what the owner reads changed. A closed one
     stays closed — expired ones included, which are closed before anything is looked up:
     asking again is how an asker that lost track learns what became of it, not a way back onto
     the list. -/

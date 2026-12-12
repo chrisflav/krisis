@@ -3,7 +3,7 @@ import Krisis.Json
 /-!
 # Decisions
 
-A decision is something waiting for Christian: an `approval`, decided elsewhere (kleis's page),
+A decision is something waiting for the owner: an `approval`, decided elsewhere (at its link),
 or a `question`, answered here. Its status only moves forward (`Status.step`), which is what
 lets an asker report state as often, as late and in whatever order it likes: a report can close
 a decision, never reopen one.
@@ -57,7 +57,7 @@ def Status.waiting : Status → Bool
 
 /-- What can happen to a decision. -/
 inductive Event where
-  /-- Christian answers a question. -/
+  /-- The owner answers a question. -/
   | answer
   /-- The asker says it is decided (an approval) or that it has the answer (a question). -/
   | resolve
@@ -164,7 +164,7 @@ def Asked.validate (a : Asked) : Except String Asked := do
     if !validLink l then throw "a link is an https URL"
   pure a
 
-/-- Whether two askings say the same thing. Only what Christian reads and answers counts: a
+/-- Whether two askings say the same thing. Only what the owner reads and answers counts: a
     changed `due` or `expires` moves the decision in the list without making an answer to it
     stale. -/
 def Asked.sameContent (a b : Asked) : Bool :=
