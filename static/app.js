@@ -1,0 +1,144 @@
+// The open list. Everything an asker wrote is set as text (textContent), never as HTML, and the
+// one link shown is an approval's, which the server only accepts as https.
+"use strict";
+
+const tokenKey = "krisis-owner-token";
+const $ = (id) => document.getElementById(id);
+
+function token() {
+  return localStorage.getItem(tokenKey);
+}
+
+async function api(method, path, body) {
+  const res = await fetch("/api/" + path, {
+    method,
+    headers: Object.assign(
+      { Authorization: "Bearer " + token() },
+      body === undefined ? {} : { "Content-Type": "application/json" }),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    localStorage.removeItem(tokenKey);
+    showSignin();
+    throw new Error("sign in again");
+  }
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function showError(e) {
+  $("error").textContent = e ? String(e.message || e) : "";
+  $("error").hidden = !e;
+}
+
+function showSignin() {
+  $("signin").hidden = false;
+  $("list").replaceChildren();
+  $("count").textContent = "";
+}
+
+function age(seconds) {
+  const d = Math.max(0, Date.now() / 1000 - seconds);
+  if (d < 3600) return Math.round(d / 60) + " min";
+  if (d < 86400) return Math.round(d / 3600) + " h";
+  return Math.round(d / 86400) + " d";
+}
+
+function when(seconds) {
+  return new Date(seconds * 1000).toLocaleString();
+}
+
+function render(decision) {
+  const li = $("item").content.firstElementChild.cloneNode(true);
+  li.querySelector(".kind").textContent = decision.kind;
+  li.querySelector(".title").textContent = decision.title;
+  const meta = [decision.source, age(decision.asked_at) + " ago"];
+  if (decision.due !== null) meta.push("due " + when(decision.due));
+  li.querySelector(".meta").textContent = meta.join(" · ");
+  li.querySelector(".body").textContent = decision.body;
+
+  if (decision.kind === "approval") {
+    const a = li.querySelector(".link");
+    if (/^https:\/\//.test(decision.link)) {
+      a.href = decision.link;
+      a.textContent = decision.link;
+    }
+    li.querySelector(".approval").hidden = false;
+    return li;
+  }
+
+  const form = li.querySelector(".answer");
+  const options = li.querySelector(".options");
+  const text = li.querySelector(".text");
+  form.hidden = false;
+  if (decision.options.length === 0) {
+    options.hidden = true;
+    text.hidden = false;
+    text.required = true;
+  } else {
+    for (const option of decision.options) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = "option-" + decision.id;
+      input.value = option;
+      input.required = true;
+      label.append(input, " ", option);
+      options.append(label);
+    }
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const chosen = form.querySelector("input[type=radio]:checked");
+    const answer = decision.options.length === 0 ? text.value : chosen && chosen.value;
+    try {
+      await api("POST", "decisions/" + decision.id + "/answer",
+        { revision: decision.revision, answer });
+      showError(null);
+    } catch (e) {
+      showError(e);
+    }
+    refresh();
+  });
+  return li;
+}
+
+async function refresh() {
+  if (!token()) return showSignin();
+  try {
+    const { decisions } = await api("GET", "decisions");
+    const open = new Set(
+      [...document.querySelectorAll("details[open]")].map((d) => d.dataset.id));
+    const items = decisions.map((d) => {
+      const li = render(d);
+      const details = li.querySelector("details");
+      details.dataset.id = d.id;
+      details.open = open.has(d.id);
+      return li;
+    });
+    $("list").replaceChildren(...items);
+    $("empty").hidden = decisions.length > 0;
+    $("count").textContent = decisions.length ? String(decisions.length) : "";
+    document.title = decisions.length ? "(" + decisions.length + ") krisis" : "krisis";
+  } catch (e) {
+    showError(e);
+  }
+}
+
+$("signin").addEventListener("submit", (event) => {
+  event.preventDefault();
+  localStorage.setItem(tokenKey, $("token").value);
+  $("token").value = "";
+  $("signin").hidden = true;
+  refresh();
+});
+
+refresh();
+// Kept current while open; server-sent events replace this later.
+setInterval(() => {
+  if (!document.hidden && !document.querySelector("details[open]")) refresh();
+}, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});

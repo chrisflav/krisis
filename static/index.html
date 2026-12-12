@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>krisis</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Waiting for you</h1>
+    <span id="count" aria-live="polite"></span>
+  </header>
+  <main>
+    <form id="signin" hidden>
+      <label for="token">Owner token</label>
+      <input id="token" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="error" class="error" role="alert" hidden></p>
+    <p id="empty" hidden>Nothing waits for a decision.</p>
+    <ol id="list"></ol>
+  </main>
+  <template id="item">
+    <li class="decision">
+      <details>
+        <summary>
+          <span class="kind"></span>
+          <span class="title"></span>
+          <span class="meta"></span>
+        </summary>
+        <p class="body"></p>
+        <p class="approval" hidden>
+          Decided on its own page, with a security key:
+          <a class="link" rel="noreferrer noopener" target="_blank"></a>
+        </p>
+        <form class="answer" hidden>
+          <fieldset class="options"></fieldset>
+          <textarea class="text" rows="3" maxlength="10000" hidden></textarea>
+          <button type="submit">Answer</button>
+        </form>
+      </details>
+    </li>
+  </template>
+</body>
+</html>
