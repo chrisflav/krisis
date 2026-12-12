@@ -43,8 +43,10 @@ structure OidcConfig where
   /-- The `sub` of each account that signs in as the owner. Anyone else who signs in is refused,
       and told their `sub`, which is how the first one is found. -/
   owners : Array String
-  /-- Passed on as `acr_values`, for a provider that can be asked for a stronger sign-in. -/
-  acrValues : Option String := none
+  /-- The sign-in levels (`acr`) accepted, weakest last or in any order: asked of the provider
+      as `acr_values`, and required of the ID token's `acr`. Asking alone would not do, since the
+      browser carries the request and can drop it. Empty: whatever the provider gives. -/
+  acr : Array String := #[]
   /-- How long a session lasts. -/
   sessionHours : Nat := 12
   deriving Inhabited
@@ -52,20 +54,35 @@ structure OidcConfig where
 instance : FromJson OidcConfig where
   fromJson? j := do
     let secret : Option String ← optField j "clientSecretFile"
-    let acr : Option String ← optField j "acrValues"
+    let acr : Option (Array String) ← optField j "acr"
     let hours : Option Nat ← optField j "sessionHours"
     return { issuer := ← j.getObjValAs? String "issuer"
              clientId := ← j.getObjValAs? String "clientId"
              clientSecretFile := secret
              owners := ← j.getObjValAs? (Array String) "owners"
-             acrValues := acr
+             acr := acr.getD #[]
              sessionHours := hours.getD 12 }
 
+/-- Whether the rest of a URL after `http://<loopback>` keeps it there: a port of digits, then a
+    path or nothing. -/
+private def staysOnLoopback (rest : String) : Bool :=
+  match rest.toList with
+  | ':' :: more =>
+    let port := more.takeWhile Char.isDigit
+    let after := more.drop port.length
+    !port.isEmpty && (after.isEmpty || after.head? == some '/')
+  | _ => false
+
 /-- `https://…`, or plain `http` to this host's loopback, for trying it out; nothing that could
-    end the URL early or hide where it goes. -/
+    end the URL early or hide where it goes -- no user part, which would make `http://localhost:1@`
+    a request to anywhere. -/
 def secureUrl (u : String) : Bool :=
-  (u.startsWith "https://" || u.startsWith "http://127.0.0.1:" || u.startsWith "http://localhost:")
-    && !u.any (fun c => c.toNat ≤ 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' ||
+  let authority := (((u.splitOn "://").drop 1).headD "").takeWhile (· != '/')
+  let loopback (h : String) := u.startsWith s!"http://{h}" &&
+    staysOnLoopback (u.drop (s!"http://{h}").length).toString
+  (u.startsWith "https://" || loopback "127.0.0.1" || loopback "localhost") &&
+    !authority.isEmpty && !authority.contains '@' &&
+    !u.any (fun c => c.toNat ≤ 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' ||
       c.toNat == 0x7f)
 
 /-- An origin: a secure URL with no path, query or user. -/

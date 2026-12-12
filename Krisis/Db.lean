@@ -228,11 +228,11 @@ def reconcile (db : Conn) (source : String) (stillOpen : Array String) (now : In
 def createSession (db : Conn) (hash sub : String) (expires : Int) : IO Unit := do
   db exec!"INSERT INTO session (hash, sub, expires) VALUES ({hash}, {sub}, {i64 expires})"
 
-/-- Whether a session is live; ended ones are cleared on the way. -/
-def sessionLive (db : Conn) (hash : String) (now : Int) : IO Bool := do
+/-- Whose a live session is; ended ones are cleared on the way. -/
+def sessionOwner? (db : Conn) (hash : String) (now : Int) : IO (Option String) := do
   db exec!"DELETE FROM session WHERE expires <= {i64 now}"
   let rows ← (← db query!"SELECT sub FROM session WHERE hash = {hash}" as String).toArray
-  pure !rows.isEmpty
+  pure rows[0]?
 
 def endSession (db : Conn) (hash : String) : IO Unit := do
   db exec!"DELETE FROM session WHERE hash = {hash}"

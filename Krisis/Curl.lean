@@ -25,8 +25,10 @@ def request (method url : String) (headers : List (String × String) := [])
     (body : Option String := none) (timeoutSeconds : Nat := 20) : IO Response := do
   let config := String.join (headers.map fun (k, v) => s!"header = {configQuote s!"{k}: {v}"}\n")
     ++ (body.map fun b => s!"data-binary = {configQuote b}\n").getD ""
-  let args := #["-sS", "--max-time", toString timeoutSeconds, "--max-filesize", "1048576",
-    "--proto", "=https,http", "-X", method, "-w", "\n%{http_code}", "--config", "-", url]
+  -- `-q` first: no `.curlrc` of the user it runs as may add `-k`, `-L` or a proxy.
+  let args := #["-q", "-sS", "--proto", "=https,http", "--proto-redir", "=https",
+    "--max-time", toString timeoutSeconds, "--max-filesize", "1048576",
+    "-X", method, "-w", "\n%{http_code}", "--config", "-", url]
   let child ← IO.Process.spawn {
     cmd := "curl", args, stdin := .piped, stdout := .piped, stderr := .piped }
   -- The handle is closed when it is dropped at the end of this block, which ends curl's input.

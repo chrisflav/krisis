@@ -78,14 +78,17 @@ decided here, so a compromised krisis can mislead but cannot approve.
 
 The page is three fixed files; no request path is ever joined onto a directory.
 
-Signing in is the authorization code flow with PKCE. `/login` remembers a fresh `state`, `nonce`
-and code verifier for ten minutes and ties the `state` to the browser with a cookie; `/callback`
-takes them back, once, and only in that browser, then exchanges the code at the provider's token
-endpoint. The ID token that comes back is read, not verified: it arrives over TLS in answer to
-krisis's own request (OpenID Connect Core §3.1.3.7), so what is checked is that it is meant for
-this sign-in — issuer, audience, expiry, nonce — and that its `sub` is one of the configured
-owners. The session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, kept only as a
-hash; a change made with it must carry the page's own `Origin`.
+Signing in is the authorization code flow with PKCE. `/login` makes a fresh `state`, `nonce`
+and code verifier and keeps them in the browser, in an `HttpOnly` cookie for ten minutes, so
+there is nothing on the server for strangers' sign-ins to crowd out; `/callback` reads them
+back, only in that browser and only for that `state`, then exchanges the code at the provider's
+token endpoint. The ID token that comes back is read, not verified: it arrives over TLS in
+answer to krisis's own request (OpenID Connect Core §3.1.3.7), so what is checked is that it is
+meant for this sign-in — issuer, audience, expiry, nonce, the level of the sign-in when one is
+required — and that its `sub` is one of the configured owners, now as well as when the session
+began. The session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, kept only as a
+hash; a change made with it must carry the page's own `Origin`. Over TLS both cookies are
+`__Host-` ones, which no sibling site can set.
 
 ## 6. The API
 
@@ -136,7 +139,7 @@ A JSON file, `--config` (default `config.json`):
     "clientId": "krisis",
     "clientSecretFile": "/run/secrets/krisis-client",
     "owners": ["<the owner's sub at the provider>"],
-    "acrValues": "phr",
+    "acr": ["https://refeds.org/profile/mfa/phr"],
     "sessionHours": 12
   },
   "ownerTokenHash": "<sha-256 hex>",
@@ -150,6 +153,8 @@ A JSON file, `--config` (default `config.json`):
 
 The owner needs a way in: `oidc` (with `publicOrigin`), `ownerTokenHash`, or both. Within
 `oidc`, `issuer`, `clientId` and `owners` are required; without `clientSecretFile` the client is
-a public one, held to PKCE alone. A sign-in by anyone not among the `owners` is refused with
+a public one, held to PKCE alone. `acr` lists the sign-in levels accepted: they are asked of
+the provider and required of the ID token, since a request that only asks can be edited on its
+way through the browser. A sign-in by anyone not among the `owners` is refused with
 their `sub`, which is how the first owner finds theirs. Each hash comes from its own
 `krisis new-token`, which prints a token and its hash; no two principals may share a token.

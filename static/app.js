@@ -20,9 +20,14 @@ async function api(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  // 401: not signed in, or no such token; 403 on the list: a token, but not the owner's.
+  // 401: not signed in, or no such token; 403 on the list: a token, but not the owner's. A
+  // stored token that no longer works is forgotten, and the request tried once more without it,
+  // which a session may answer.
   if (res.status === 401 || (res.status === 403 && path === "decisions")) {
-    localStorage.removeItem(tokenKey);
+    if (token()) {
+      localStorage.removeItem(tokenKey);
+      return api(method, path, body);
+    }
     showSignin(data.signIn);
     throw new Error("sign in again");
   }
@@ -128,6 +133,10 @@ async function refresh() {
     });
     $("list").replaceChildren(...items);
     $("signin-link").hidden = true;
+    $("signin").hidden = true;
+    // A session can be ended here; a token is ended by forgetting it.
+    const me = await api("GET", "me");
+    $("signout").hidden = !me.session;
     $("empty").hidden = decisions.length > 0;
     $("count").textContent = decisions.length ? String(decisions.length) : "";
     document.title = decisions.length ? "(" + decisions.length + ") krisis" : "krisis";
@@ -152,11 +161,6 @@ $("signout").addEventListener("click", async () => {
   }
   showSignin("/login");
 });
-
-// Whether this is a session, which can be ended here; a token is ended by forgetting it.
-api("GET", "me").then((me) => {
-  $("signout").hidden = !me.session;
-}).catch(() => {});
 
 // Kept current while shown, except while a decision is open: rebuilding the list would throw
 // away an answer being written. Server-sent events replace this later.

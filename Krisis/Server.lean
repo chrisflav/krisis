@@ -27,8 +27,6 @@ namespace Krisis.Server
 structure AppContext where
   config : Config
   db : Std.Mutex Db.Conn
-  /-- Sign-ins under way, by `state`. -/
-  pending : Std.Mutex (Array Oidc.Pending)
   /-- The provider's endpoints, once discovered. -/
   endpoints : Std.Mutex (Option Oidc.Endpoints)
 
@@ -95,8 +93,17 @@ inductive Principal where
   | owner (session : Bool)
   | asker (a : Asker)
 
-def sessionCookie : String := "krisis_session"
-def loginCookie : String := "krisis_login"
+def AppContext.secure (ctx : AppContext) : Bool :=
+  (ctx.config.publicOrigin.getD "").startsWith "https://"
+
+/-- Over TLS the cookies are `__Host-` ones, which a browser takes only from this very host --
+    with `Secure`, `Path=/` and no `Domain` -- so no sibling site under the same domain can set
+    one that shadows them. -/
+def AppContext.sessionCookie (ctx : AppContext) : String :=
+  (if ctx.secure then "__Host-" else "") ++ "krisis_session"
+
+def AppContext.loginCookie (ctx : AppContext) : String :=
+  (if ctx.secure then "__Host-" else "") ++ "krisis_login"
 
 /-- The value of a cookie of the request. -/
 def cookieOf (header : String → Option String) (name : String) : Option String := do
@@ -107,8 +114,7 @@ def cookieOf (header : String → Option String) (name : String) : Option String
 
 /-- A cookie's attributes: the whole site, never to scripts, and over TLS when the page is. -/
 def AppContext.cookieAttrs (ctx : AppContext) (sameSite : String) : String :=
-  s!"; Path=/; HttpOnly; SameSite={sameSite}" ++
-    (if (ctx.config.publicOrigin.getD "").startsWith "https://" then "; Secure" else "")
+  s!"; Path=/; HttpOnly; SameSite={sameSite}" ++ (if ctx.secure then "; Secure" else "")
 
 /-- By bearer token if the request carries one -- a bad one is refused even beside a good
     cookie -- and else by the session cookie. -/
@@ -118,10 +124,11 @@ def AppContext.authenticate (ctx : AppContext) (header : String → Option Strin
     let h := Crypto.sha256Hex token
     if some h == ctx.config.ownerTokenHash then return some (.owner false)
     return (ctx.config.askers.find? (·.tokenHash == h)).map .asker
-  if ctx.config.oidc.isNone then return none
-  let some token := cookieOf header sessionCookie | return none
-  let live ← ctx.withDb (Db.sessionLive · (Crypto.sha256Hex token) (← nowSeconds))
-  return if live then some (.owner true) else none
+  let some c := ctx.config.oidc | return none
+  let some token := cookieOf header ctx.sessionCookie | return none
+  let sub ← ctx.withDb (Db.sessionOwner? · (Crypto.sha256Hex token) (← nowSeconds))
+  -- An owner taken out of the configuration is signed out with it.
+  return if sub.any c.owners.contains then some (.owner true) else none
 
 def decisions (ds : Array Decision) : Json := Json.mkObj [("decisions", toJson (ds.map (·.toJson)))]
 
@@ -209,10 +216,11 @@ def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := 
   | .owner s, .get, ["me"] => ok (Json.mkObj [("role", "owner"), ("session", s)])
   | .asker a, .get, ["me"] => ok (Json.mkObj [("role", "asker"), ("name", a.name)])
   | .owner true, .delete, ["session"] =>
-    if let some token := cookieOf r.header sessionCookie then
+    if let some token := cookieOf r.header ctx.sessionCookie then
       ctx.dbM (Db.endSession · (Crypto.sha256Hex token))
     pure { body := Json.mkObj [("signedOut", true)]
-           headers := [("Set-Cookie", s!"{sessionCookie}={ctx.cookieAttrs "Strict"}; Max-Age=0")] }
+           headers := [("Set-Cookie",
+             s!"{ctx.sessionCookie}={ctx.cookieAttrs "Strict"}; Max-Age=0")] }
   | .owner _, _, "asked" :: _ => fail (.forbidden "only an asker asks")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
   | .owner _, _, _ => ownerRoutes ctx r
@@ -260,6 +268,8 @@ def signInFailed (status : Std.Http.Status) (why : String) : Async (Response Bod
     |>.header! "Content-Type" "text/plain; charset=utf-8").text
     s!"Signing in did not work: {why}\n\nTry again: /login\n"
 
+/-- The provider's endpoints, discovered once and kept: a provider that moves them needs a
+    restart. A failure is not kept, so the next sign-in tries again. -/
 def AppContext.endpoints! (ctx : AppContext) (c : OidcConfig) : IO Oidc.Endpoints :=
   ctx.endpoints.atomically do
     if let some e ← get then return e
@@ -267,35 +277,33 @@ def AppContext.endpoints! (ctx : AppContext) (c : OidcConfig) : IO Oidc.Endpoint
     set (some e)
     return e
 
-/-- `/login`: remember a new sign-in, tie it to this browser, and send it to the provider. -/
+/-- `/login`: a new sign-in, kept in this browser, and the browser sent to the provider. -/
 def login (ctx : AppContext) (c : OidcConfig) (origin : String) : Async (Response Body.Full) := do
   let e ← try (ctx.endpoints! c : IO _) catch err =>
     log "oidc" s!"discovery: {err}"
     return ← signInFailed .badGateway "the identity provider cannot be reached"
-  let now ← (nowSeconds : IO Int)
-  let p ← (Oidc.newPending now : IO Oidc.Pending)
-  (ctx.pending.atomically (modify fun ps =>
-    let live := ps.filter (·.expires > now)
-    (if live.size ≥ Oidc.maxPending then live.extract 1 live.size else live).push p) : IO Unit)
+  let p ← (Oidc.newLogin : IO Oidc.Login)
   redirect (Oidc.authorizeUrl c e origin p)
-    [s!"{loginCookie}={p.state}{ctx.cookieAttrs "Lax"}; Max-Age={Oidc.pendingSeconds}"]
+    [s!"{ctx.loginCookie}={p.encode}{ctx.cookieAttrs "Lax"}; Max-Age={Oidc.loginSeconds}"]
 
-/-- `/callback`: the provider's answer. The `state` must be this browser's and still pending;
-    it is spent either way. -/
+/-- An error code as OAuth spells them, and nothing else: the query is anyone's to write, and
+    the page that shows it is krisis's. -/
+def errorCode (e : String) : String :=
+  if !e.isEmpty && e.length ≤ 64 && e.all (fun c => ('a' ≤ c && c ≤ 'z') || c == '_') then e
+  else "an error"
+
+/-- `/callback`: the provider's answer, for the sign-in this browser started. The login cookie
+    goes either way; the code is good once, at the provider. -/
 def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
     (query : String → Option String) (header : String → Option String) :
     Async (Response Body.Full) := do
-  let clear := s!"{loginCookie}={ctx.cookieAttrs "Lax"}; Max-Age=0"
+  let some p := (cookieOf header ctx.loginCookie).bind Oidc.Login.decode
+    | signInFailed .badRequest "this sign-in was started in another browser, or long ago"
+  if query "state" != some p.state then
+    return ← signInFailed .badRequest "this answer is for another sign-in"
   if let some err := query "error" then
-    return ← signInFailed .forbidden s!"the identity provider said {err}"
-  let some state := query "state" | signInFailed .badRequest "no state"
-  if cookieOf header loginCookie != some state then
-    return ← signInFailed .badRequest "this sign-in was started in another browser, or long ago"
+    return ← signInFailed .forbidden s!"the identity provider said {errorCode err}"
   let now ← (nowSeconds : IO Int)
-  let some p ← (ctx.pending.atomically (modifyGet fun ps =>
-      (ps.find? fun p => p.state == state && p.expires > now, ps.filter (·.state != state))) :
-      IO (Option Oidc.Pending))
-    | signInFailed .badRequest "this sign-in has expired or was used already"
   if let some iss := query "iss" then
     if iss != c.issuer then return ← signInFailed .badRequest "the answer is from another issuer"
   let some code := query "code" | signInFailed .badRequest "no code"
@@ -319,8 +327,8 @@ def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
     let seconds := (c.sessionHours * 3600 : Nat)
     (ctx.withDb (Db.createSession · (Crypto.sha256Hex token) sub (now + seconds)) : IO Unit)
     log "oidc" s!"{sub} signed in"
-    redirect "/" [clear,
-      s!"{sessionCookie}={token}{ctx.cookieAttrs "Strict"}; Max-Age={seconds}"]
+    redirect "/" [s!"{ctx.loginCookie}={ctx.cookieAttrs "Lax"}; Max-Age=0",
+      s!"{ctx.sessionCookie}={token}{ctx.cookieAttrs "Strict"}; Max-Age={seconds}"]
 
 /-- The page's files, and nothing else: any other path is the page itself. A fixed list, not
     a path joined onto a directory, so no decoded segment (`%2F`, `..`, an absolute path) can

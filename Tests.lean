@@ -185,17 +185,46 @@ def signIn (s : Suite) : IO Unit := do
     "http://id.example.org/authorize") matches .error _)
   let e : Oidc.Endpoints :=
     { authorization := "https://id.example.org/authorize", token := "" }
-  let p : Oidc.Pending := { state := "s", nonce := "n", verifier := "v", expires := 0 }
+  let p : Oidc.Login := { state := "s", nonce := "n", verifier := "v" }
   let url := Oidc.authorizeUrl c e "https://k.example.org" p
   let expected := "https://id.example.org/authorize?response_type=code&client_id=krisis" ++
     "&redirect_uri=https%3A%2F%2Fk.example.org%2Fcallback&scope=openid&state=s&nonce=n" ++
     "&code_challenge=" ++ Oidc.challengeOf "v" ++ "&code_challenge_method=S256"
   s.eq "the authorize URL" url expected
 
+  s.check "https" (secureUrl "https://id.example.org/token")
+  s.check "loopback with a port" (secureUrl "http://127.0.0.1:8080/token" &&
+    secureUrl "http://localhost:1")
+  s.check "not plain http elsewhere" !(secureUrl "http://id.example.org/token")
+  s.check "no user part" !(secureUrl "http://localhost:1@evil.example/token" ||
+    secureUrl "http://127.0.0.1:80@evil.example/" || secureUrl "https://a@id.example.org/")
+  s.check "no other host after loopback" !(secureUrl "http://127.0.0.1.evil.example:1/" ||
+    secureUrl "http://localhost:1evil/")
+
+  let l : Oidc.Login := { state := Encoding.base64url (ByteArray.mk (Array.replicate 32 1))
+                          nonce := Encoding.base64url (ByteArray.mk (Array.replicate 32 2))
+                          verifier := Encoding.base64url (ByteArray.mk (Array.replicate 32 3)) }
+  s.check "the login cookie, and back" (Oidc.Login.decode l.encode == some l)
+  s.check "not a login cookie" ((Oidc.Login.decode "a.b.c").isNone &&
+    (Oidc.Login.decode (l.encode ++ ".x")).isNone)
+
+  let strict : OidcConfig := { c with acr := #["phr", "phrh"] }
+  s.check "a level asked for" ((Oidc.check strict (claims [("acr", "phr")]) "n1" 1000).toOption ==
+    some "abc")
+  s.check "a weaker level" (Oidc.check strict (claims [("acr", "mfa")]) "n1" 1000
+    matches .error _)
+  s.check "no level said" (Oidc.check strict (claims []) "n1" 1000 matches .error _)
+  let strictUrl := Oidc.authorizeUrl strict e "https://k.example.org" p
+  s.check "levels are asked for" ((strictUrl.splitOn "&acr_values=phr%20phrh").length == 2)
+
+  s.eq "an error code" (Server.errorCode "access_denied") "access_denied"
+  s.eq "not a message" (Server.errorCode "Call +1 555 0100") "an error"
+
   let headers (cookie : String) : String → Option String := fun k =>
     if k == "cookie" then some cookie else none
   s.eq "a cookie" (Server.cookieOf (headers "a=1; krisis_session=x=y; b=2") "krisis_session")
     (some "x=y")
+  s.eq "the first of two" (Server.cookieOf (headers "k=1; k=2") "k") (some "1")
   s.eq "a cookie whose name ends another's" (Server.cookieOf (headers "xkrisis_session=1")
     "krisis_session") none
 
@@ -282,12 +311,12 @@ def store (s : Suite) : IO Unit := do
       Db.maxOpenPerSource
     -- Sessions.
     Db.createSession db "h1" "abc" 400
-    s.check "a session" (← Db.sessionLive db "h1" 399)
-    s.check "not another" !(← Db.sessionLive db "h2" 399)
-    s.check "until it ends" !(← Db.sessionLive db "h1" 400)
+    s.eq "a session, and whose" (← Db.sessionOwner? db "h1" 399) (some "abc")
+    s.eq "not another" (← Db.sessionOwner? db "h2" 399) none
+    s.eq "until it ends" (← Db.sessionOwner? db "h1" 400) none
     Db.createSession db "h3" "abc" 500
     Db.endSession db "h3"
-    s.check "or is signed out" !(← Db.sessionLive db "h3" 401)
+    s.eq "or is signed out" (← Db.sessionOwner? db "h3" 401) none
   finally
     for suffix in ["", "-shm", "-wal"] do
       try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()

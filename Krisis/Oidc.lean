@@ -7,10 +7,12 @@ import Krisis.Encoding
 /-!
 # Signing in through OpenID Connect
 
-The authorization code flow with PKCE (`S256`), krisis as the client. `/login` remembers a
-fresh `state`, `nonce` and code verifier under the `state`, binds the `state` to the browser
-with a cookie, and sends the browser to the provider; `/callback` takes that entry back (once),
-exchanges the code at the token endpoint and reads the ID token's claims.
+The authorization code flow with PKCE (`S256`), krisis as the client. `/login` makes a fresh
+`state`, `nonce` and code verifier, keeps them in the browser -- an `HttpOnly` cookie, which
+the page's scripts cannot read and no other site can send -- and sends the browser to the
+provider; `/callback` reads them back, checks the `state`, exchanges the code at the token
+endpoint and reads the ID token's claims. Nothing is kept on the server until the session, so
+nobody can crowd a sign-in out by starting many of their own.
 
 The ID token's signature is not checked: it comes straight from the token endpoint, over TLS
 and in answer to krisis's own request, so TLS has already said who sent it (OpenID Connect Core
@@ -46,35 +48,45 @@ def discover (c : OidcConfig) : IO Endpoints := do
   if r.status != 200 then throw (IO.userError s!"discovery: HTTP {r.status}")
   IO.ofExcept (Json.parse r.body >>= endpointsOf c)
 
-/-- One sign-in under way. -/
-structure Pending where
+/-- One sign-in under way, as the browser keeps it. -/
+structure Login where
   state : String
   nonce : String
   verifier : String
-  expires : Int
+  deriving BEq, Repr
 
-/-- How long a sign-in may take, in seconds, and how many may be under way at once. -/
-def pendingSeconds : Int := 600
-def maxPending : Nat := 100
+/-- How long a sign-in may take, in seconds: the login cookie's lifetime. -/
+def loginSeconds : Nat := 600
 
 def random : IO String := return Encoding.base64url (← IO.getRandomBytes 32)
 
-def newPending (now : Int) : IO Pending :=
-  return { state := ← random, nonce := ← random, verifier := ← random
-           expires := now + pendingSeconds }
+def newLogin : IO Login :=
+  return { state := ← random, nonce := ← random, verifier := ← random }
+
+/-- The login cookie's value: the three, base64url each, so a `.` cannot occur within one. -/
+def Login.encode (l : Login) : String := s!"{l.state}.{l.nonce}.{l.verifier}"
+
+def Login.decode (v : String) : Option Login :=
+  match v.splitOn "." with
+  | [state, nonce, verifier] =>
+    if [state, nonce, verifier].all (fun p => p.length == 43 &&
+        (Encoding.unbase64url p).isSome) then
+      some { state, nonce, verifier }
+    else none
+  | _ => none
 
 def challengeOf (verifier : String) : String :=
   Encoding.base64url (Crypto.sha256 verifier.toUTF8)
 
 def redirectUri (publicOrigin : String) : String := publicOrigin ++ "/callback"
 
-def authorizeUrl (c : OidcConfig) (e : Endpoints) (publicOrigin : String) (p : Pending) :
+def authorizeUrl (c : OidcConfig) (e : Endpoints) (publicOrigin : String) (p : Login) :
     String :=
   let fields := [("response_type", "code"), ("client_id", c.clientId),
     ("redirect_uri", redirectUri publicOrigin), ("scope", "openid"), ("state", p.state),
     ("nonce", p.nonce), ("code_challenge", challengeOf p.verifier),
     ("code_challenge_method", "S256")] ++
-    (c.acrValues.map fun a => [("acr_values", a)]).getD []
+    (if c.acr.isEmpty then [] else [("acr_values", " ".intercalate c.acr.toList)])
   e.authorization ++ (if e.authorization.contains '?' then "&" else "?") ++
     Encoding.formEncode fields
 
@@ -101,6 +113,10 @@ def check (c : OidcConfig) (claims : Json) (nonce : String) (now : Int) :
   if exp ≤ now then throw "the ID token has expired"
   if (claims.getObjValAs? String "nonce").toOption != some nonce then
     throw "the ID token is for another sign-in"
+  if !c.acr.isEmpty then
+    match claims.getObjValAs? String "acr" with
+    | .ok a => if !c.acr.contains a then throw s!"the sign-in was at level {a}, not one asked for"
+    | .error _ => throw "the ID token does not say how the sign-in was made"
   let sub ← claims.getObjValAs? String "sub"
   if sub.isEmpty then throw "the ID token names nobody"
   return sub
