@@ -1,4 +1,4 @@
-import Krisis.Json
+import Krisis.Model
 
 /-!
 # Configuration
@@ -15,7 +15,22 @@ namespace Krisis
 structure Asker where
   name : String
   tokenHash : String
+  /-- Where this asker's approvals are decided, `https://host`: an asker without one asks
+      questions only, and one with one lists approvals whose link is under it alone. An
+      approval is shown with krisis's own words about a security key, so this is what keeps
+      an agent from putting a lookalike page there. -/
+  approvalOrigin : Option String := none
   deriving FromJson, Inhabited
+
+/-- Whether this asker may ask this: a question always; an approval only under its origin. -/
+def Asker.mayAsk (a : Asker) (asked : Asked) : Except String Unit :=
+  match asked.kind, a.approvalOrigin, asked.link with
+  | .question, _, _ => pure ()
+  | .approval, none, _ => throw s!"{a.name} asks questions, not for approvals"
+  | .approval, some o, some l =>
+    if l.startsWith (o ++ "/") then pure ()
+    else throw s!"{a.name}'s approvals are decided under {o}/"
+  | .approval, some _, none => throw "an approval links to where it is decided"
 
 structure Config where
   host : String := "127.0.0.1"
@@ -38,6 +53,11 @@ def Config.ofJson (j : Json) : Except String Config := do
     if !hashOk a.tokenHash then throw s!"asker {a.name}: 'tokenHash' is a SHA-256 in lowercase hex"
     if a.name.isEmpty || !a.name.all (fun c => c.isAlphanum || c == '-' || c == '_') then
       throw s!"asker '{a.name}': a name is letters, digits, '-' and '_'"
+    if let some o := a.approvalOrigin then
+      let host := (o.drop 8).toString
+      if !o.startsWith "https://" || host.isEmpty ||
+          host.any (fun c => c == '/' || c == '?' || c == '#' || c == '@' || c.toNat ≤ 0x20) then
+        throw s!"asker {a.name}: 'approvalOrigin' is https://host, with no path"
   let names := askers.map Asker.name
   let hashes := askers.map Asker.tokenHash
   if names.any (fun n => (names.filter (· == n)).size > 1) then

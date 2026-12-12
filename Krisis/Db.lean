@@ -123,37 +123,54 @@ def expireDue (db : Conn) (now : Int) : IO Nat := do
     RETURNING id" as String).toArray
   pure rows.size
 
+/-- The most decisions one asker may have open at once: an agent cannot bury the list. -/
+def maxOpenPerSource : Nat := 50
+
+/-- What asking came to. -/
+inductive Asking where
+  | ok (d : Decision)
+  /-- It was asked before as the other kind; nothing changed. -/
+  | otherKind (d : Decision)
+  /-- The asker has `maxOpenPerSource` decisions open already. -/
+  | full
+
 /-- Ask, or ask again. A new `(source, externalId)` is a new open decision. An open one takes
-    what it is asked now, its revision bumped if anything changed. A closed one stays closed:
+    what it is asked now, its revision bumped if what Christian reads changed. A closed one
+    stays closed — expired ones included, which are closed before anything is looked up:
     asking again is how an asker that lost track learns what became of it, not a way back onto
     the list. -/
-def ask (db : Conn) (source externalId : String) (a : Asked) (now : Int) : IO Decision :=
+def ask (db : Conn) (source externalId : String) (a : Asked) (now : Int) : IO Asking :=
   withTransaction db do
+    let _ ← expireDue db now
     let options := (toJson a.options).compress
     match ← find? db source externalId with
     | none =>
+      let n ← (← db query!"SELECT count(*) FROM decision
+        WHERE source = {source} AND status = 'open'" as Int64).toArray
+      if n[0]!.toInt ≥ maxOpenPerSource then return .full
       let id ← randomId
       db exec!"INSERT INTO decision (id, source, external_id, kind, title, body, options, link,
           due, expires, revision, status, answer, asked_at, updated_at)
         VALUES ({id}, {source}, {externalId}, {a.kind.name}, {a.title}, {a.body}, {options},
           {a.link}, {a.due.map i64}, {a.expires.map i64}, 1, 'open', NULL, {i64 now}, {i64 now})"
-      pure { id, source, externalId, asked := a, revision := 1, status := .open
-             askedAt := now, updatedAt := now }
+      pure (.ok { id, source, externalId, asked := a, revision := 1, status := .open
+                  askedAt := now, updatedAt := now })
     | some d =>
-      if d.status != .open || d.asked == a then return d
-      if d.asked.kind != a.kind then
-        throw (IO.userError s!"{externalId} was asked as an {d.asked.kind.name}")
-      let revision := d.revision + 1
+      if d.asked.kind != a.kind then return .otherKind d
+      if d.status != .open || d.asked == a then return .ok d
+      let revision := if d.asked.sameContent a then d.revision else d.revision + 1
       db exec!"UPDATE decision SET title = {a.title}, body = {a.body}, options = {options},
           link = {a.link}, due = {a.due.map i64}, expires = {a.expires.map i64},
           revision = {i64 revision}, updated_at = {i64 now}
         WHERE id = {d.id} AND status = 'open'"
-      pure { d with asked := a, revision, updatedAt := now }
+      pure (.ok { d with asked := a, revision, updatedAt := now })
 
-/-- Apply an event to a decision, from the status it is in now. -/
+/-- Apply an event to a decision, from the status it is in now — after closing what has
+    expired, so that nothing past its `expires` is answered, withdrawn or resolved. -/
 def apply (db : Conn) (id : String) (event : Event) (now : Int)
     (answer : Option String := none) (revision : Option Nat := none) : IO Outcome :=
   withTransaction db do
+    let _ ← expireDue db now
     let some d ← get? db id | return .notFound
     if let some r := revision then
       if r != d.revision then
@@ -182,7 +199,8 @@ def ofSource (db : Conn) (source : String) (now : Int) (limit : Nat := 200) :
   let _ ← expireDue db now
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, body, options, link, due,
     expires, revision, status, answer, asked_at, updated_at FROM decision
-    WHERE source = {source} ORDER BY asked_at DESC LIMIT {Int64.ofNat limit}" as Row).toArray
+    WHERE source = {source} ORDER BY asked_at DESC, rowid DESC LIMIT {Int64.ofNat limit}"
+    as Row).toArray
   rows.mapM Row.toDecision
 
 /-- An asker reports everything it still has open: any open decision of its that is not among
@@ -190,6 +208,7 @@ def ofSource (db : Conn) (source : String) (now : Int) (limit : Nat := 200) :
     it closed. -/
 def reconcile (db : Conn) (source : String) (stillOpen : Array String) (now : Int) :
     IO (Array String) := withTransaction db do
+  let _ ← expireDue db now
   let open_ ← (← db query!"SELECT id, external_id FROM decision
     WHERE source = {source} AND status = 'open'" as (String × String)).toArray
   let gone := open_.filter fun (_, ext) => !stillOpen.contains ext

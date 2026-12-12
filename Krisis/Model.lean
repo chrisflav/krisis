@@ -114,8 +114,12 @@ def maxOption : Nat := 200
 def maxAnswer : Nat := 10000
 def maxExternalId : Nat := 200
 
+/-- Times are seconds since the epoch, and stored as 64-bit integers: anything outside this
+    range is refused rather than wrapped. 2^40 seconds is beyond the year 36000. -/
+def maxTime : Int := 2 ^ 40
+
 def validExternalId (s : String) : Bool :=
-  !s.isEmpty && s.length ≤ maxExternalId &&
+  !s.isEmpty && s.length ≤ maxExternalId && s != "." && s != ".." &&
     s.all fun c => c.isAlphanum || c == '.' || c == '_' || c == ':' || c == '-'
 
 /-- An `https` URL with a host and no whitespace or control characters. -/
@@ -123,14 +127,34 @@ def validLink (s : String) : Bool :=
   s.startsWith "https://" && s.length ≤ 2000 && s.length > 8 &&
     s.all fun c => c.toNat > 0x20 && c.toNat != 0x7f
 
+/-- Characters that make text show something other than what it says: control characters,
+    and the invisible and direction-changing format characters (soft hyphen, zero-width
+    characters, bidirectional embeddings, overrides and isolates, word joiners, the BOM). -/
+def deceptive (c : Char) : Bool :=
+  let n := c.toNat
+  n < 0x20 || (0x7f ≤ n && n ≤ 0x9f) || n == 0xad || (0x200b ≤ n && n ≤ 0x200f) ||
+    (0x202a ≤ n && n ≤ 0x202e) || (0x2060 ≤ n && n ≤ 0x2069) || n == 0xfeff
+
+/-- One line of plain text: no deceptive character at all. -/
+def plainLine (s : String) : Bool := !s.any deceptive
+
+/-- Plain text over several lines: line breaks and tabs, and no other deceptive character. -/
+def plainText (s : String) : Bool := !s.any fun c => deceptive c && c != '\n' && c != '\t'
+
 def Asked.validate (a : Asked) : Except String Asked := do
   if a.title.trimAscii.isEmpty then throw "a decision needs a title"
   if a.title.length > maxTitle then throw s!"the title is longer than {maxTitle} characters"
-  if a.title.any (· == '\n') then throw "the title is one line"
+  if !plainLine a.title then throw "the title is one line of plain text"
   if a.body.length > maxBody then throw s!"the body is longer than {maxBody} characters"
+  if !plainText a.body then throw "the body is plain text: no control or format characters"
   if a.options.size > maxOptions then throw s!"more than {maxOptions} options"
-  if a.options.any (fun o => o.trimAscii.isEmpty || o.length > maxOption) then
-    throw s!"an option is empty or longer than {maxOption} characters"
+  if a.options.any (fun o => o.trimAscii.isEmpty || o.length > maxOption || !plainLine o) then
+    throw s!"an option is one line of plain text, up to {maxOption} characters"
+  if a.options.any (fun o => (a.options.filter (· == o)).size > 1) then
+    throw "two options are the same"
+  for t in [a.due, a.expires] do
+    if let some t := t then
+      if t < 0 || t ≥ maxTime then throw "a time is seconds since 1970, and not that far off"
   match a.kind, a.link with
   | .approval, none => throw "an approval links to where it is decided"
   | .approval, some _ =>
@@ -140,10 +164,18 @@ def Asked.validate (a : Asked) : Except String Asked := do
     if !validLink l then throw "a link is an https URL"
   pure a
 
+/-- Whether two askings say the same thing. Only what Christian reads and answers counts: a
+    changed `due` or `expires` moves the decision in the list without making an answer to it
+    stale. -/
+def Asked.sameContent (a b : Asked) : Bool :=
+  a.kind == b.kind && a.title == b.title && a.body == b.body && a.options == b.options &&
+    a.link == b.link
+
 /-- Whether `answer` answers a question with these options: one of them, or — with none —
     any text within bounds. -/
 def validAnswer (options : Array String) (answer : String) : Bool :=
-  if options.isEmpty then !answer.trimAscii.isEmpty && answer.length ≤ maxAnswer
+  if options.isEmpty then
+    !answer.trimAscii.isEmpty && answer.length ≤ maxAnswer && plainText answer
   else options.contains answer
 
 /-! ## JSON -/

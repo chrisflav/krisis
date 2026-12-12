@@ -55,7 +55,8 @@ keeps the list true when a report is lost.
 
 ## 3. Answers getting back
 
-An agent reads its decision's state and answer (`GET /api/decisions/<id>`) when it next looks.
+An agent reads its decision's state and answer (`GET /api/asked/<external_id>`) when it next
+looks.
 A resident that should not wait for its next wake-up gets one: krisis can tell orchestra, which
 already wakes residents on a schedule (later; polling first).
 
@@ -69,10 +70,17 @@ already wakes residents on a schedule (later; polling first).
 
 ## 5. Trust
 
-What an agent writes is untrusted text: escaped, links shown as written, `https` only, no
-markup that can look like krisis's own controls. An agent can only add to the list and take back
-its own; only Christian's session answers. Approvals are never decided here, so a compromised
-krisis can mislead but cannot approve.
+What an agent writes is untrusted text: shown as text, never as markup; bounded; one line for
+titles and options; no control characters, and none of the invisible or direction-changing ones
+that make text show something other than what it says. An agent can only add to the list —
+at most 50 open at once — and take back its own; only Christian's session answers.
+
+An approval is shown with krisis's own words about a security key, so it is the one thing that
+must not come from just anyone: an asker lists approvals only if the configuration gives it an
+`approvalOrigin` (kleis's), and only with links under it. The agents ask questions. Approvals
+are never decided here, so a compromised krisis can mislead but cannot approve.
+
+The page is three fixed files; no request path is ever joined onto a directory.
 
 ## 6. The API
 

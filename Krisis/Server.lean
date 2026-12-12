@@ -35,9 +35,14 @@ structure Req where
   body : String
   header : String → Option String
 
-def Req.bearer (r : Req) : Option String := do
-  let h ← r.header "authorization"
-  if h.startsWith "Bearer " then some (h.drop 7).toString else none
+/-- The token of `Authorization: Bearer <token>`; the scheme is matched without regard to case. -/
+def bearerOf (header : String → Option String) : Option String := do
+  let h ← header "authorization"
+  if (h.take 7).toString.toLower == "bearer " then some (h.drop 7).toString.trimAscii.toString
+  else none
+
+/-- The largest request body read: a decision's fields at their limits fit with room to spare. -/
+def maxBodyBytes : Nat := 64 * 1024
 
 structure ApiResponse where
   status : Std.Http.Status := .ok
@@ -49,6 +54,8 @@ inductive ApiError where
   | forbidden (msg : String)
   | notFound (msg : String)
   | conflict (msg : String) (current : Option Decision)
+  | tooMany (msg : String)
+  | tooLarge
   | server (msg : String)
 
 def ApiError.toResponse : ApiError → ApiResponse
@@ -58,6 +65,10 @@ def ApiError.toResponse : ApiError → ApiResponse
   | .notFound m => { status := .notFound, body := Json.mkObj [("error", m)] }
   | .conflict m d => { status := .conflict
                        body := Json.mkObj [("error", m), ("decision", toJson (d.map (·.toJson)))] }
+  | .tooMany m => { status := .tooManyRequests, body := Json.mkObj [("error", m)] }
+  | .tooLarge => { status := .payloadTooLarge
+                   body := Json.mkObj [("error",
+                     s!"a request body is at most {maxBodyBytes} bytes")] }
   | .server m => { status := .internalServerError, body := Json.mkObj [("error", m)] }
 
 abbrev ApiM := ExceptT ApiError IO
@@ -74,14 +85,15 @@ def parseJson (body : String) : ApiM Json :=
 
 inductive Principal where
   | owner
-  | asker (name : String)
+  | asker (a : Asker)
 
-def AppContext.authenticate (ctx : AppContext) (r : Req) : Option Principal := do
-  let token ← r.bearer
+def AppContext.authenticate (ctx : AppContext) (header : String → Option String) :
+    Option Principal := do
+  let token ← bearerOf header
   let h := Crypto.sha256Hex token
   if h == ctx.config.ownerTokenHash then return .owner
   let a ← ctx.config.askers.find? (·.tokenHash == h)
-  return .asker a.name
+  return .asker a
 
 def decisions (ds : Array Decision) : Json := Json.mkObj [("decisions", toJson (ds.map (·.toJson)))]
 
@@ -96,15 +108,15 @@ def externalId (s : String) : ApiM String :=
   if validExternalId s then pure s
   else fail (.badRequest "an external id is up to 200 letters, digits and . _ : -")
 
-def ask (ctx : AppContext) (source ext : String) (r : Req) : ApiM ApiResponse := do
+def ask (ctx : AppContext) (asker : Asker) (ext : String) (r : Req) : ApiM ApiResponse := do
   let a ← match Asked.ofJson (← parseJson r.body) >>= Asked.validate with
     | .ok a => pure a
     | .error e => fail (.badRequest e)
-  let now ← liftIO nowSeconds
-  -- `Db.ask` refuses only one thing: asking an approval again as a question, or the reverse.
-  match ← liftIO (ctx.withDb (Db.ask · source ext a now)).toBaseIO with
+  if let .error e := asker.mayAsk a then fail (.forbidden e)
+  match ← ctx.dbM (Db.ask · asker.name ext a (← liftIO nowSeconds)) with
   | .ok d => ok d.toJson
-  | .error e => fail (.conflict (toString e) none)
+  | .otherKind d => fail (.conflict s!"{ext} was asked as {d.asked.kind.name}" (some d))
+  | .full => fail (.tooMany s!"{Db.maxOpenPerSource} decisions are open already")
 
 def mine (ctx : AppContext) (source ext : String) : ApiM Decision := do
   let some d ← ctx.dbM (Db.find? · source ext) | fail (.notFound "no such decision")
@@ -122,11 +134,12 @@ def reconcile (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse 
   let closed ← ctx.dbM (Db.reconcile · source stillOpen (← liftIO nowSeconds))
   ok (Json.mkObj [("closed", toJson closed)])
 
-def askerRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse := do
+def askerRoutes (ctx : AppContext) (asker : Asker) (r : Req) : ApiM ApiResponse := do
+  let source := asker.name
   match r.method, r.segments with
   | .get, ["asked"] => ok (decisions (← ctx.dbM (Db.ofSource · source (← liftIO nowSeconds))))
   | .put, ["asked"] => reconcile ctx source r
-  | .put, ["asked", e] => ask ctx source (← externalId e) r
+  | .put, ["asked", e] => ask ctx asker (← externalId e) r
   | .get, ["asked", e] =>
     let ext ← externalId e
     let _ ← ctx.dbM (Db.expireDue · (← liftIO nowSeconds))
@@ -147,7 +160,8 @@ def answer (ctx : AppContext) (id : String) (r : Req) : ApiM ApiResponse := do
   if d.asked.kind == .approval then
     fail (.conflict "an approval is decided at its link" (some d))
   if !validAnswer d.asked.options text then
-    fail (.badRequest (if d.asked.options.isEmpty then "the answer is empty or too long"
+    fail (.badRequest (if d.asked.options.isEmpty
+      then "the answer is empty, too long or not plain text"
       else "the answer is one of the options"))
   outcome (← ctx.dbM (Db.apply · id .answer (← liftIO nowSeconds) text revision))
 
@@ -161,19 +175,19 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   | .post, ["decisions", id, "answer"] => answer ctx id r
   | _, _ => fail (.notFound "no such endpoint")
 
-def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
-  let some p := ctx.authenticate r | fail (.unauthorized "present a token")
+/-- Who may reach what: the owner the list, an asker its own decisions. -/
+def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := do
   match p, r.method, r.segments with
   | .owner, .get, ["me"] => ok (Json.mkObj [("role", "owner")])
-  | .asker n, .get, ["me"] => ok (Json.mkObj [("role", "asker"), ("name", n)])
+  | .asker a, .get, ["me"] => ok (Json.mkObj [("role", "asker"), ("name", a.name)])
   | .owner, _, "asked" :: _ => fail (.forbidden "only an asker asks")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
   | .owner, _, _ => ownerRoutes ctx r
-  | .asker n, _, _ => askerRoutes ctx n r
+  | .asker a, _, _ => askerRoutes ctx a r
 
-def runApi (ctx : AppContext) (r : Req) : IO ApiResponse := do
+def runApi (ctx : AppContext) (p : Principal) (r : Req) : IO ApiResponse := do
   try
-    match ← (dispatch ctx r).run with
+    match ← (dispatch ctx p r).run with
     | .ok resp => pure resp
     | .error e => pure e.toResponse
   catch e =>
@@ -186,36 +200,49 @@ def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
-  (Response.withStatus r.status |>.header! "Cache-Control" "no-store").json r.body.compress
+  (Response.withStatus r.status
+    |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Content-Type-Options" "nosniff").json r.body.compress
+
+/-- The page's files, and nothing else: any other path is the page itself. A fixed list, not
+    a path joined onto a directory, so no decoded segment (`%2F`, `..`, an absolute path) can
+    name another file. -/
+def staticFile : List String → String
+  | ["app.js"] => "app.js"
+  | ["style.css"] => "style.css"
+  | _ => "index.html"
 
 def contentTypeOf (name : String) : String :=
   if name.endsWith ".html" then "text/html; charset=utf-8"
   else if name.endsWith ".js" then "text/javascript; charset=utf-8"
   else if name.endsWith ".css" then "text/css; charset=utf-8"
-  else if name.endsWith ".svg" then "image/svg+xml"
   else "application/octet-stream"
 
-/-- The page loads nothing from anywhere else, runs no inline script, and cannot be framed. -/
+/-- The page loads nothing from anywhere else, runs no inline script, posts no form anywhere,
+    and cannot be framed. -/
 def withPageHeaders (b : Response.Builder) : Response.Builder :=
   b |>.header! "Content-Security-Policy"
-      "default-src 'self'; img-src 'self' data:; style-src 'self'; frame-ancestors 'none'"
+      "default-src 'self'; img-src 'self' data:; style-src 'self'; base-uri 'none'; \
+       form-action 'self'; frame-ancestors 'none'"
     |>.header! "X-Content-Type-Options" "nosniff"
     |>.header! "X-Frame-Options" "DENY"
     |>.header! "Referrer-Policy" "no-referrer"
 
-def serveStatic (ctx : AppContext) (segs : List String) : Async (Response Body.Full) := do
-  if segs.any (fun s => s == ".." || s.startsWith ".") then
-    return ← Response.notFound.text "not found"
-  let rel := if segs.isEmpty then "index.html" else "/".intercalate segs
-  let path := ctx.config.staticDir / rel
-  let file := if (← (path.pathExists : IO Bool)) && !(← (path.isDir : IO Bool)) then path
-    else ctx.config.staticDir / "index.html"
+def serveStatic (ctx : AppContext) (method : Method) (segs : List String) :
+    Async (Response Body.Full) := do
+  if method != .get && method != .head then
+    return ← (Response.withStatus .methodNotAllowed).text "the page is only read"
+  let name := staticFile segs
+  let file := ctx.config.staticDir / name
   if !(← (file.pathExists : IO Bool)) then
-    return ← Response.notFound.text s!"no frontend at {ctx.config.staticDir}"
+    return ← Response.notFound.text "no frontend"
   let bytes ← (IO.FS.readBinFile file : IO ByteArray)
   (withPageHeaders Response.ok
-    |>.header! "Content-Type" (contentTypeOf file.toString)
+    |>.header! "Content-Type" (contentTypeOf name)
     |>.header! "Cache-Control" "no-cache").fromBytes bytes
+
+def apiError (e : ApiError) : Async (Response Body.Any) := do
+  return ((← buildResponse e.toResponse : Response Body.Full) : Response Body.Any)
 
 structure AppHandler where
   ctx : AppContext
@@ -226,17 +253,25 @@ instance : Handler AppHandler where
     let segs := (req.line.uri.path.toDecodedSegments.filter (· ≠ "")).toList
     match segs with
     | "api" :: rest =>
-      let body ← req.body.readAll (maximumSize := some (64 * 1024 : UInt64))
+      -- The token first: nothing is read for a caller without one.
+      let some p := h.ctx.authenticate (headerValue req)
+        | apiError (.unauthorized "present a token")
+      let body ← try
+          some <$> req.body.readAll (maximumSize := some (maxBodyBytes.toUInt64))
+        catch _ => pure none
+      let some body := body | apiError .tooLarge
       let r : Req := { method := req.line.method, segments := rest, body
                        header := headerValue req }
-      return ((← buildResponse (← (runApi h.ctx r : IO ApiResponse)) : Response Body.Full) :
+      return ((← buildResponse (← (runApi h.ctx p r : IO ApiResponse)) : Response Body.Full) :
         Response Body.Any)
-    | _ => return ((← serveStatic h.ctx segs : Response Body.Full) : Response Body.Any)
+    | _ => return ((← serveStatic h.ctx req.line.method segs : Response Body.Full) :
+        Response Body.Any)
   onFailure _ err := do
     log "http" s!"connection error: {err}"
 
 def serve (ctx : AppContext) : Async Server := do
-  let ip := IPv4Addr.ofString ctx.config.host |>.getD (IPv4Addr.ofParts 127 0 0 1)
+  let some ip := IPv4Addr.ofString ctx.config.host
+    | throw (IO.userError s!"'host' is an IPv4 address, not {ctx.config.host}")
   let addr : SocketAddress := .v4 { addr := ip, port := ctx.config.port }
   Std.Http.Server.serve addr (AppHandler.mk ctx) { maxHeaders := 128 }
 

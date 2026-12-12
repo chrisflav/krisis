@@ -18,7 +18,8 @@ async function api(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) {
+  // 401: no such token; 403 on the list: a token, but not the owner's.
+  if (res.status === 401 || (res.status === 403 && path === "decisions")) {
     localStorage.removeItem(tokenKey);
     showSignin();
     throw new Error("sign in again");
@@ -134,11 +135,12 @@ $("signin").addEventListener("submit", (event) => {
   refresh();
 });
 
-refresh();
-// Kept current while open; server-sent events replace this later.
-setInterval(() => {
+// Kept current while shown, except while a decision is open: rebuilding the list would throw
+// away an answer being written. Server-sent events replace this later.
+function refreshIfIdle() {
   if (!document.hidden && !document.querySelector("details[open]")) refresh();
-}, 15000);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
-});
+}
+
+refresh();
+setInterval(refreshIfIdle, 15000);
+document.addEventListener("visibilitychange", refreshIfIdle);
