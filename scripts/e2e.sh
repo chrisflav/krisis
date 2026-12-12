@@ -62,6 +62,8 @@ cb=$(curl -s -o /dev/null -w '%{redirect_url}' "$l")
 expect "another browser's callback" 400 "$(c -o /dev/null -w '%{http_code}' "$cb")"
 c -o /dev/null "$K/login"
 expect "a forged state" 400 "$(c -o /dev/null -w '%{http_code}' "$K/callback?code=x&state=forged")"
+expect "spends the sign-in" 0 "$(grep -c krisis_login "$dir/jar")"
+c -o /dev/null "$K/login"
 expect "the provider's error, not its words" "Signing in did not work: the identity provider said an error" \
   "$(c "$K/callback?state=$(sed -n 's/.*krisis_login\t\([^.]*\)\..*/\1/p' "$dir/jar")&error=Call%20us" | head -1)"
 

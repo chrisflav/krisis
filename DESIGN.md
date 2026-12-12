@@ -139,7 +139,7 @@ A JSON file, `--config` (default `config.json`):
     "clientId": "krisis",
     "clientSecretFile": "/run/secrets/krisis-client",
     "owners": ["<the owner's sub at the provider>"],
-    "acr": ["https://refeds.org/profile/mfa/phr"],
+    "acr": ["phr", "phrh"],
     "sessionHours": 12
   },
   "ownerTokenHash": "<sha-256 hex>",
@@ -153,8 +153,9 @@ A JSON file, `--config` (default `config.json`):
 
 The owner needs a way in: `oidc` (with `publicOrigin`), `ownerTokenHash`, or both. Within
 `oidc`, `issuer`, `clientId` and `owners` are required; without `clientSecretFile` the client is
-a public one, held to PKCE alone. `acr` lists the sign-in levels accepted: they are asked of
-the provider and required of the ID token, since a request that only asks can be edited on its
-way through the browser. A sign-in by anyone not among the `owners` is refused with
+a public one, held to PKCE alone. `acr` lists the sign-in levels accepted, each as the provider
+writes it in its ID tokens and stronger ones included, since a provider may sign in at more than
+was asked: they are asked of the provider as `acr_values` and required of the ID token, since a
+request that only asks can be edited on its way through the browser. A sign-in by anyone not among the `owners` is refused with
 their `sub`, which is how the first owner finds theirs. Each hash comes from its own
 `krisis new-token`, which prints a token and its hash; no two principals may share a token.

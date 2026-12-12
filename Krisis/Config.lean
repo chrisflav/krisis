@@ -43,9 +43,10 @@ structure OidcConfig where
   /-- The `sub` of each account that signs in as the owner. Anyone else who signs in is refused,
       and told their `sub`, which is how the first one is found. -/
   owners : Array String
-  /-- The sign-in levels (`acr`) accepted, weakest last or in any order: asked of the provider
-      as `acr_values`, and required of the ID token's `acr`. Asking alone would not do, since the
-      browser carries the request and can drop it. Empty: whatever the provider gives. -/
+  /-- The sign-in levels (`acr`) accepted, each as the provider writes it in ID tokens, the
+      stronger ones included: asked of the provider as `acr_values`, and required of the ID
+      token's `acr`. Asking alone would not do, since the browser carries the request and can
+      drop it. Empty: whatever the provider gives. -/
   acr : Array String := #[]
   /-- How long a session lasts. -/
   sessionHours : Nat := 12

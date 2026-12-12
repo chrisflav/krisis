@@ -261,8 +261,9 @@ def redirect (location : String) (cookies : List String := []) : Async (Response
     |>.header! "Referrer-Policy" "no-referrer")).text ""
 
 /-- A sign-in that went wrong, said in plain text with the way back. -/
-def signInFailed (status : Std.Http.Status) (why : String) : Async (Response Body.Full) :=
-  (Response.withStatus status
+def signInFailed (status : Std.Http.Status) (why : String) (cookies : List String := []) :
+    Async (Response Body.Full) :=
+  (cookies.foldl (fun b c => b.header! "Set-Cookie" c) <| Response.withStatus status
     |>.header! "Cache-Control" "no-store"
     |>.header! "X-Content-Type-Options" "nosniff"
     |>.header! "Content-Type" "text/plain; charset=utf-8").text
@@ -299,6 +300,9 @@ def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
     Async (Response Body.Full) := do
   let some p := (cookieOf header ctx.loginCookie).bind Oidc.Login.decode
     | signInFailed .badRequest "this sign-in was started in another browser, or long ago"
+  -- Spent either way: every answer from here on clears the login cookie.
+  let clear := [s!"{ctx.loginCookie}={ctx.cookieAttrs "Lax"}; Max-Age=0"]
+  let signInFailed (status : Std.Http.Status) (why : String) := signInFailed status why clear
   if query "state" != some p.state then
     return ← signInFailed .badRequest "this answer is for another sign-in"
   if let some err := query "error" then
