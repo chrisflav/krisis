@@ -3,5 +3,8 @@ import Krisis.Util
 import Krisis.Crypto
 import Krisis.Model
 import Krisis.Config
+import Krisis.Encoding
+import Krisis.Curl
+import Krisis.Oidc
 import Krisis.Db
 import Krisis.Server

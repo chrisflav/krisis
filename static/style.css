@@ -104,10 +104,28 @@ input[type="password"] {
   font: inherit;
 }
 
-button {
+button,
+.button {
   font: inherit;
   padding: 0.5rem 1rem;
   margin: 0.5rem 0 1rem;
+}
+
+.button {
+  display: inline-block;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+#signout {
+  margin: 0 0 0 auto;
+  padding: 0.25rem 0.75rem;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 .error {

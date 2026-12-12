@@ -11,8 +11,10 @@
   <header>
     <h1>Waiting for you</h1>
     <span id="count" aria-live="polite"></span>
+    <button id="signout" type="button" hidden>Sign out</button>
   </header>
   <main>
+    <a id="signin-link" class="button" href="/login" hidden>Sign in</a>
     <form id="signin" hidden>
       <label for="token">Owner token</label>
       <input id="token" type="password" autocomplete="current-password" required>

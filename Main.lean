@@ -20,8 +20,13 @@ def loadConfig (args : List String) : IO Config := do
 
 def serve (config : Config) : IO Unit := do
   let db ← Db.connect config.dbPath
-  let ctx : Server.AppContext := { config, db := ← Std.Mutex.new db }
-  log "main" s!"listening on {config.host}:{config.port}, {config.askers.size} asker(s)"
+  let ctx : Server.AppContext := { config, db := ← Std.Mutex.new db
+                                   pending := ← Std.Mutex.new #[]
+                                   endpoints := ← Std.Mutex.new none }
+  let signIn := match config.oidc with
+    | some c => s!", sign-in through {c.issuer}"
+    | none => ""
+  log "main" s!"listening on {config.host}:{config.port}, {config.askers.size} asker(s){signIn}"
   Async.block do
     let server ← Server.serve ctx
     server.waitShutdown

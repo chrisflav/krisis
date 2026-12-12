@@ -3,17 +3,19 @@ import Std.Sync.Mutex
 import Krisis.Config
 import Krisis.Crypto
 import Krisis.Db
+import Krisis.Oidc
 
 /-!
 # HTTP server
 
-Two kinds of principal, both by bearer token:
+Two kinds of principal:
 
-- **the owner**: reads what is waiting and answers questions;
-- **an asker**, by name: asks, reads and withdraws its own decisions, reports them resolved, and
-  reports the set it still has open. Every asker route names an `external_id`, and the asker's
-  name is the `source` it is looked up under, so an asker cannot so much as name another's
-  decision.
+- **the owner**, signed in through the identity provider (a session cookie) or by bearer token:
+  reads what is waiting and answers questions;
+- **an asker**, by name and bearer token: asks, reads and withdraws its own decisions, reports
+  them resolved, and reports the set it still has open. Every asker route names an
+  `external_id`, and the asker's name is the `source` it is looked up under, so an asker cannot
+  so much as name another's decision.
 
 Nobody approves anything here: an approval is decided at its link, and krisis only lists it.
 -/
@@ -25,6 +27,10 @@ namespace Krisis.Server
 structure AppContext where
   config : Config
   db : Std.Mutex Db.Conn
+  /-- Sign-ins under way, by `state`. -/
+  pending : Std.Mutex (Array Oidc.Pending)
+  /-- The provider's endpoints, once discovered. -/
+  endpoints : Std.Mutex (Option Oidc.Endpoints)
 
 def AppContext.withDb (ctx : AppContext) (act : Db.Conn → IO α) : IO α :=
   ctx.db.atomically do act (← get)
@@ -47,6 +53,7 @@ def maxBodyBytes : Nat := 64 * 1024
 structure ApiResponse where
   status : Std.Http.Status := .ok
   body : Json := Json.mkObj []
+  headers : List (String × String) := []
 
 inductive ApiError where
   | badRequest (msg : String)
@@ -84,16 +91,37 @@ def parseJson (body : String) : ApiM Json :=
   | .error e => fail (.badRequest s!"invalid JSON: {e}")
 
 inductive Principal where
-  | owner
+  /-- The owner; `session` when by the sign-in cookie rather than a token. -/
+  | owner (session : Bool)
   | asker (a : Asker)
 
+def sessionCookie : String := "krisis_session"
+def loginCookie : String := "krisis_login"
+
+/-- The value of a cookie of the request. -/
+def cookieOf (header : String → Option String) (name : String) : Option String := do
+  let raw ← header "cookie"
+  let pair ← (raw.splitOn ";").find? fun p => (p.trimAscii.toString.splitOn "=").head? == some name
+  let v := ("=".intercalate ((pair.trimAscii.toString.splitOn "=").drop 1))
+  if v.isEmpty then none else some v
+
+/-- A cookie's attributes: the whole site, never to scripts, and over TLS when the page is. -/
+def AppContext.cookieAttrs (ctx : AppContext) (sameSite : String) : String :=
+  s!"; Path=/; HttpOnly; SameSite={sameSite}" ++
+    (if (ctx.config.publicOrigin.getD "").startsWith "https://" then "; Secure" else "")
+
+/-- By bearer token if the request carries one -- a bad one is refused even beside a good
+    cookie -- and else by the session cookie. -/
 def AppContext.authenticate (ctx : AppContext) (header : String → Option String) :
-    Option Principal := do
-  let token ← bearerOf header
-  let h := Crypto.sha256Hex token
-  if h == ctx.config.ownerTokenHash then return .owner
-  let a ← ctx.config.askers.find? (·.tokenHash == h)
-  return .asker a
+    IO (Option Principal) := do
+  if let some token := bearerOf header then
+    let h := Crypto.sha256Hex token
+    if some h == ctx.config.ownerTokenHash then return some (.owner false)
+    return (ctx.config.askers.find? (·.tokenHash == h)).map .asker
+  if ctx.config.oidc.isNone then return none
+  let some token := cookieOf header sessionCookie | return none
+  let live ← ctx.withDb (Db.sessionLive · (Crypto.sha256Hex token) (← nowSeconds))
+  return if live then some (.owner true) else none
 
 def decisions (ds : Array Decision) : Json := Json.mkObj [("decisions", toJson (ds.map (·.toJson)))]
 
@@ -178,11 +206,16 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
 /-- Who may reach what: the owner the list, an asker its own decisions. -/
 def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := do
   match p, r.method, r.segments with
-  | .owner, .get, ["me"] => ok (Json.mkObj [("role", "owner")])
+  | .owner s, .get, ["me"] => ok (Json.mkObj [("role", "owner"), ("session", s)])
   | .asker a, .get, ["me"] => ok (Json.mkObj [("role", "asker"), ("name", a.name)])
-  | .owner, _, "asked" :: _ => fail (.forbidden "only an asker asks")
+  | .owner true, .delete, ["session"] =>
+    if let some token := cookieOf r.header sessionCookie then
+      ctx.dbM (Db.endSession · (Crypto.sha256Hex token))
+    pure { body := Json.mkObj [("signedOut", true)]
+           headers := [("Set-Cookie", s!"{sessionCookie}={ctx.cookieAttrs "Strict"}; Max-Age=0")] }
+  | .owner _, _, "asked" :: _ => fail (.forbidden "only an asker asks")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
-  | .owner, _, _ => ownerRoutes ctx r
+  | .owner _, _, _ => ownerRoutes ctx r
   | .asker a, _, _ => askerRoutes ctx a r
 
 def runApi (ctx : AppContext) (p : Principal) (r : Req) : IO ApiResponse := do
@@ -200,9 +233,94 @@ def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
-  (Response.withStatus r.status
+  (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status
     |>.header! "Cache-Control" "no-store"
-    |>.header! "X-Content-Type-Options" "nosniff").json r.body.compress
+    |>.header! "X-Content-Type-Options" "nosniff")).json r.body.compress
+
+/-! ## Signing in -/
+
+/-- A caller nobody knows, told where the owner signs in when there is a way. -/
+def AppContext.unauthorized (ctx : AppContext) : ApiResponse :=
+  let signIn := if ctx.config.oidc.isSome then [("signIn", Json.str "/login")] else []
+  { status := .unauthorized
+    body := Json.mkObj ([("error", Json.str "sign in, or present a token")] ++ signIn) }
+
+/-- A redirect, with cookies to set. -/
+def redirect (location : String) (cookies : List String := []) : Async (Response Body.Full) :=
+  (cookies.foldl (fun b c => b.header! "Set-Cookie" c) (Response.withStatus .found
+    |>.header! "Location" location
+    |>.header! "Cache-Control" "no-store"
+    |>.header! "Referrer-Policy" "no-referrer")).text ""
+
+/-- A sign-in that went wrong, said in plain text with the way back. -/
+def signInFailed (status : Std.Http.Status) (why : String) : Async (Response Body.Full) :=
+  (Response.withStatus status
+    |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Content-Type-Options" "nosniff"
+    |>.header! "Content-Type" "text/plain; charset=utf-8").text
+    s!"Signing in did not work: {why}\n\nTry again: /login\n"
+
+def AppContext.endpoints! (ctx : AppContext) (c : OidcConfig) : IO Oidc.Endpoints :=
+  ctx.endpoints.atomically do
+    if let some e ← get then return e
+    let e ← Oidc.discover c
+    set (some e)
+    return e
+
+/-- `/login`: remember a new sign-in, tie it to this browser, and send it to the provider. -/
+def login (ctx : AppContext) (c : OidcConfig) (origin : String) : Async (Response Body.Full) := do
+  let e ← try (ctx.endpoints! c : IO _) catch err =>
+    log "oidc" s!"discovery: {err}"
+    return ← signInFailed .badGateway "the identity provider cannot be reached"
+  let now ← (nowSeconds : IO Int)
+  let p ← (Oidc.newPending now : IO Oidc.Pending)
+  (ctx.pending.atomically (modify fun ps =>
+    let live := ps.filter (·.expires > now)
+    (if live.size ≥ Oidc.maxPending then live.extract 1 live.size else live).push p) : IO Unit)
+  redirect (Oidc.authorizeUrl c e origin p)
+    [s!"{loginCookie}={p.state}{ctx.cookieAttrs "Lax"}; Max-Age={Oidc.pendingSeconds}"]
+
+/-- `/callback`: the provider's answer. The `state` must be this browser's and still pending;
+    it is spent either way. -/
+def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
+    (query : String → Option String) (header : String → Option String) :
+    Async (Response Body.Full) := do
+  let clear := s!"{loginCookie}={ctx.cookieAttrs "Lax"}; Max-Age=0"
+  if let some err := query "error" then
+    return ← signInFailed .forbidden s!"the identity provider said {err}"
+  let some state := query "state" | signInFailed .badRequest "no state"
+  if cookieOf header loginCookie != some state then
+    return ← signInFailed .badRequest "this sign-in was started in another browser, or long ago"
+  let now ← (nowSeconds : IO Int)
+  let some p ← (ctx.pending.atomically (modifyGet fun ps =>
+      (ps.find? fun p => p.state == state && p.expires > now, ps.filter (·.state != state))) :
+      IO (Option Oidc.Pending))
+    | signInFailed .badRequest "this sign-in has expired or was used already"
+  if let some iss := query "iss" then
+    if iss != c.issuer then return ← signInFailed .badRequest "the answer is from another issuer"
+  let some code := query "code" | signInFailed .badRequest "no code"
+  let e ← try (ctx.endpoints! c : IO _) catch err =>
+    log "oidc" s!"discovery: {err}"
+    return ← signInFailed .badGateway "the identity provider cannot be reached"
+  let claims ← try (Oidc.exchange c e origin code p.verifier : IO _) catch err =>
+    log "oidc" s!"token: {err}"
+    return ← signInFailed .badGateway "the identity provider cannot be reached"
+  match claims >>= (Oidc.check c · p.nonce now) with
+  | .error why =>
+    log "oidc" s!"refused: {why}"
+    signInFailed .forbidden why
+  | .ok sub =>
+    if !c.owners.contains sub then
+      log "oidc" s!"refused: {sub} is not an owner"
+      return ← signInFailed .forbidden
+        s!"the account {sub} is not this list's owner. To make it so, add its `sub` to \
+          oidc.owners."
+    let token := Encoding.base64url (← (IO.getRandomBytes 32 : IO ByteArray))
+    let seconds := (c.sessionHours * 3600 : Nat)
+    (ctx.withDb (Db.createSession · (Crypto.sha256Hex token) sub (now + seconds)) : IO Unit)
+    log "oidc" s!"{sub} signed in"
+    redirect "/" [clear,
+      s!"{sessionCookie}={token}{ctx.cookieAttrs "Strict"}; Max-Age={seconds}"]
 
 /-- The page's files, and nothing else: any other path is the page itself. A fixed list, not
     a path joined onto a directory, so no decoded segment (`%2F`, `..`, an absolute path) can
@@ -251,20 +369,34 @@ instance : Handler AppHandler where
   ResponseBody := Body.Any
   onRequest h req := do
     let segs := (req.line.uri.path.toDecodedSegments.filter (· ≠ "")).toList
-    match segs with
-    | "api" :: rest =>
-      -- The token first: nothing is read for a caller without one.
-      let some p := h.ctx.authenticate (headerValue req)
-        | apiError (.unauthorized "present a token")
+    let ctx := h.ctx
+    match segs, ctx.config.oidc, ctx.config.publicOrigin with
+    | ["login"], some c, some origin =>
+      if req.line.method != .get then return ← apiError (.notFound "no such endpoint")
+      return ((← login ctx c origin : Response Body.Full) : Response Body.Any)
+    | ["callback"], some c, some origin =>
+      if req.line.method != .get then return ← apiError (.notFound "no such endpoint")
+      return ((← callback ctx c origin (fun k => req.line.uri.query.get k) (headerValue req) :
+        Response Body.Full) : Response Body.Any)
+    | "api" :: rest, _, _ =>
+      -- Who it is first: nothing is read for a caller nobody knows.
+      let some p ← (ctx.authenticate (headerValue req) : IO _)
+        | return ((← buildResponse ctx.unauthorized : Response Body.Full) : Response Body.Any)
+      -- A cookie goes with every request to this site, whoever made the page that sent it, so
+      -- a change by cookie must come from the page itself.
+      if p matches .owner true then
+        if req.line.method != .get && req.line.method != .head &&
+            headerValue req "origin" != ctx.config.publicOrigin then
+          return ← apiError (.forbidden "a change by session comes from the page itself")
       let body ← try
           some <$> req.body.readAll (maximumSize := some (maxBodyBytes.toUInt64))
         catch _ => pure none
       let some body := body | apiError .tooLarge
       let r : Req := { method := req.line.method, segments := rest, body
                        header := headerValue req }
-      return ((← buildResponse (← (runApi h.ctx p r : IO ApiResponse)) : Response Body.Full) :
+      return ((← buildResponse (← (runApi ctx p r : IO ApiResponse)) : Response Body.Full) :
         Response Body.Any)
-    | _ => return ((← serveStatic h.ctx req.line.method segs : Response Body.Full) :
+    | _, _, _ => return ((← serveStatic ctx req.line.method segs : Response Body.Full) :
         Response Body.Any)
   onFailure _ err := do
     log "http" s!"connection error: {err}"
