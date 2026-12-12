@@ -58,6 +58,7 @@ looks. Telling it sooner is for later; polling first.
 
 - One page, phone first: the open list; a question opens to its body, its options and a text
   box; an approval opens to its summary and a button to the page where it is decided.
+- The page refreshes the list every 15 s while it is open.
 - Until sign-in through an identity provider (OpenID Connect) exists, the owner is a token the
   page asks for once and keeps in the browser.
 - Later: the page updates when the list changes (server-sent events), and a count for a badge
@@ -123,4 +124,5 @@ A JSON file, `--config` (default `config.json`):
 }
 ```
 
-`krisis new-token` prints a token and the hash that goes here.
+Only `ownerTokenHash` is required. Each hash comes from its own `krisis new-token`, which
+prints a token and its hash; no two principals may share a token.

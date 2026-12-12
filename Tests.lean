@@ -22,10 +22,10 @@ def Suite.eq [BEq α] [Repr α] (s : Suite) (name : String) (actual expected : �
   s.check name (actual == expected) s!"\n    expected {repr expected}\n    actual   {repr actual}"
 
 def question : Asked :=
-  { kind := .question, title := "Restart echo's Kompass?", options := #["yes", "no"] }
+  { kind := .question, title := "Restart the backup job?", options := #["yes", "no"] }
 
 def approval : Asked :=
-  { kind := .approval, title := "Merge nixos-config#175"
+  { kind := .approval, title := "Merge #42"
     link := some "https://approvals.example.org/approve/00ff" }
 
 def transitions (s : Suite) : IO Unit := do
@@ -125,7 +125,7 @@ def askOk (db : Db.Conn) (source ext : String) (a : Asked) (now : Int) : IO Deci
 
 def store (s : Suite) : IO Unit := do
   IO.println "store"
-  let dir := (← IO.getEnv "TMPDIR").getD "/tmp"
+  let dir := ((← IO.getEnv "TMPDIR").filter (!·.isEmpty)).getD "/tmp"
   let path : System.FilePath := dir / s!"krisis-test-{← randomId}.db"
   let db ← Db.connect path
   try
@@ -136,7 +136,7 @@ def store (s : Suite) : IO Unit := do
     let moved ← askOk db "ops" "q1" { question with due := some 500 } 101
     s.eq "asked again with another due: same revision"
       (moved.revision, moved.asked.due) (1, some 500)
-    let changed := { question with title := "Restart echo's Kompass now?" }
+    let changed := { question with title := "Restart the backup job now?" }
     let d2 ← askOk db "ops" "q1" changed 102
     s.eq "asked again changed: revision 2" (d2.id, d2.revision) (d.id, 2)
     match ← Db.ask db "ops" "q1" approval 102 with
