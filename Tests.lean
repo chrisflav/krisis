@@ -1040,6 +1040,11 @@ def webPush (s : Suite) : IO Unit := do
   s.check "nothing curl would expand into many requests"
     (!sender.allows "https://fcm.googleapis.com/fcm/send/{a,b}" &&
      !sender.allows "https://fcm.googleapis.com/fcm/send/[1-100000]")
+  s.check "a host that is a plain DNS name"
+    (!sender.allows "https://evil.example\\.web.push.apple.com/p" &&
+     !sender.allows "https://evil.example%2f.web.push.apple.com/p" &&
+     !sender.allows "https://evil.example!.web.push.apple.com/p" &&
+     sender.allows "https://web.push.apple.com/p")
   s.eq "only the host of a URL in the log"
     (Curl.hostOf "https://fcm.googleapis.com/fcm/send/secret?x", Curl.hostOf "nothing")
     ("fcm.googleapis.com", "nothing")
