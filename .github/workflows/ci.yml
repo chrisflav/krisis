@@ -17,6 +17,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        # The build needs no git credentials: none are left in .git/config for it to read.
+        with:
+          persist-credentials: false
 
       # Installs the toolchain from lean-toolchain, caches .lake, then runs
       # `lake build` and `lake test` (the `test` executable).
