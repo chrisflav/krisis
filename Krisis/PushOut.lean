@@ -51,14 +51,18 @@ def Sender.load (c : PushConfig) : IO Sender := do
 
 /-- Whether a device's endpoint is one krisis posts to: `https`, at an allowed host, on the
     default port. No braces or brackets, which no push service's endpoint has and which curl
-    would otherwise expand into many requests. -/
+    would otherwise expand into many requests. The host is a plain DNS name -- letters, digits,
+    `.` and `-` -- so that what is compared with the allowed hosts is the host curl connects to,
+    and not a string curl or a proxy would read another way. -/
 def Sender.allows (s : Sender) (endpoint : String) : Bool :=
   endpoint.length ≤ 2000 &&
   !endpoint.any (fun (c : Char) => c.toNat ≤ 0x20 || c.toNat == 0x7f || "{}[]".contains c) &&
   match WebPush.audienceOf endpoint, WebPush.hostOf endpoint with
   | some aud, some host =>
     let port := ((aud.drop 8).toString.splitOn ":").drop 1
-    (port == [] || port == ["443"]) && s.allowedHosts.any (WebPush.hostMatches · host)
+    (port == [] || port == ["443"]) && !host.isEmpty &&
+      host.all (fun c => c.isAlphanum || c == '.' || c == '-') &&
+      s.allowedHosts.any (WebPush.hostMatches · host)
   | _, _ => false
 
 /-- What a push service made of a message. -/
